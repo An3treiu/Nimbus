@@ -20,9 +20,13 @@ docker compose up -d
 Caddy obtains a Let's Encrypt certificate for `NIMBUS_DOMAIN` and proxies to
 Nimbus. Open `https://<your-domain>` and enter your admin token when prompted.
 
-Data (the SQLite cache + encrypted OAuth token + one-time recovery key) lives in
-the `nimbus-data` volume at `/data`. **Back up `/data`** — though GitHub remains
-the source of truth, so the cache can always be rebuilt with `POST /api/sync`.
+Data (the SQLite cache + encrypted OAuth token + optional recovery-key file)
+lives in the `nimbus-data` volume at `/data`. With encryption on, the *wrapped*
+data key is also backed up to your repo at `.nimbus/vault.json` and restored
+automatically at startup if `/data` is lost — so a lost cache no longer destroys
+an encrypted drive (set `NIMBUS_GITHUB_TOKEN` so the restore can authenticate).
+GitHub stays the source of truth; the file cache rebuilds with `POST /api/sync`.
+Still **back up `/data`** to preserve sessions and the recovery-key file.
 
 ## Option 2 — Bare-metal binary + your own proxy
 
@@ -61,6 +65,12 @@ WantedBy=multi-user.target
 - Terminate TLS at the proxy; never expose `:8080` directly.
 - Enable client-side encryption (`NIMBUS_ENCRYPTION_PASSPHRASE`) so GitHub only
   ever stores ciphertext; store the printed recovery key somewhere safe.
+- Nimbus stamps defense-in-depth headers (CSP, `nosniff`, frame/referrer/COOP)
+  on every response — make sure your proxy doesn't strip them.
+- **No built-in rate limiting yet** — add it at the proxy for `/api/auth/*` and
+  `/s/*`. See [`SECURITY.md`](../SECURITY.md) for the full hardening guide.
+- The provided `docker-compose.yml` runs Nimbus as a non-root user with dropped
+  capabilities, `no-new-privileges`, and a read-only root filesystem.
 - Health check: `GET /healthz` returns `200 ok` (unauthenticated).
 
 ## Updating

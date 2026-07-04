@@ -224,12 +224,13 @@ impl GitHubClient {
         }
     }
 
-    /// Create a tree applying several add/update/delete changes on top of `base_tree`.
+    /// Create a tree applying several add/update/delete changes, optionally on
+    /// top of `base_tree` (omit it to build a fresh tree for a new branch).
     async fn create_tree_multi(
         &self,
         owner: &str,
         repo: &str,
-        base_tree: &str,
+        base_tree: Option<&str>,
         changes: &[TreeChange],
     ) -> Result<String> {
         let url = format!("{}/git/trees", self.repo_url(owner, repo));
@@ -245,14 +246,18 @@ impl GitHubClient {
                 }),
             })
             .collect();
-        let payload = serde_json::json!({ "base_tree": base_tree, "tree": entries });
+        let mut payload = serde_json::json!({ "tree": entries });
+        if let Some(base) = base_tree {
+            payload["base_tree"] = serde_json::Value::String(base.to_string());
+        }
         let body: ShaHolder =
             json_or_err(self.post(&url).json(&payload), "create_tree_multi").await?;
         Ok(body.sha)
     }
 
-    /// Apply a batch of tree changes (add/update/delete) as one commit on `branch`.
-    /// Returns the new commit SHA. The branch must already exist.
+    /// Apply a batch of tree changes (add/update/delete) as one atomic commit on
+    /// `branch`, creating the branch if it doesn't exist yet. Returns the new
+    /// commit SHA.
     pub async fn commit_changes(
         &self,
         owner: &str,
@@ -261,19 +266,25 @@ impl GitHubClient {
         changes: &[TreeChange],
         message: &str,
     ) -> Result<String> {
-        let head = self
-            .get_branch_head(owner, repo, branch)
-            .await?
-            .ok_or_else(|| NimbusError::GitHub(format!("branch {branch} does not exist")))?;
-        let base_tree = self.get_commit_tree(owner, repo, &head).await?;
-        let tree = self
-            .create_tree_multi(owner, repo, &base_tree, changes)
-            .await?;
-        let commit = self
-            .create_commit(owner, repo, message, &tree, &[head])
-            .await?;
-        self.update_branch(owner, repo, branch, &commit).await?;
-        Ok(commit)
+        match self.get_branch_head(owner, repo, branch).await? {
+            Some(head) => {
+                let base_tree = self.get_commit_tree(owner, repo, &head).await?;
+                let tree = self
+                    .create_tree_multi(owner, repo, Some(&base_tree), changes)
+                    .await?;
+                let commit = self
+                    .create_commit(owner, repo, message, &tree, &[head])
+                    .await?;
+                self.update_branch(owner, repo, branch, &commit).await?;
+                Ok(commit)
+            }
+            None => {
+                let tree = self.create_tree_multi(owner, repo, None, changes).await?;
+                let commit = self.create_commit(owner, repo, message, &tree, &[]).await?;
+                self.create_branch(owner, repo, branch, &commit).await?;
+                Ok(commit)
+            }
+        }
     }
 
     /// List all blob entries on `branch` (recursive). Empty if the branch is missing.

@@ -38,6 +38,12 @@ pub struct AppState {
     pub vault: Option<Vault>,
     /// When set, `/api/*` requires this token (Bearer header or cookie).
     pub admin_token: Option<String>,
+    /// When true, `/api/*` is reachable with no credential *only while no admin
+    /// token is set and no account exists* (loopback/local convenience). Defaults
+    /// to true on loopback binds, false otherwise — see `main.rs`.
+    pub allow_no_auth: bool,
+    /// Max accepted upload body size in bytes (see `Config::max_upload_bytes`).
+    pub max_upload_bytes: usize,
 }
 
 /// Auth gate for `/api/*`. When `admin_token` is configured, requires a matching
@@ -87,9 +93,14 @@ async fn require_auth(
             return Ok(next.run(req).await);
         }
     }
-    // 3. Open instance: no admin token and no accounts (loopback/dev).
-    let no_users = crate::users::user_count(&st.pool).await.unwrap_or(0) == 0;
-    if st.admin_token.is_none() && no_users {
+    // 3. Explicitly-opted-in open instance: no admin token, open mode allowed,
+    //    and no accounts exist yet (loopback/local bootstrap). Fails CLOSED on any
+    //    DB error — the gate only opens on a *definitive* zero-user count, so a
+    //    transient SQLite error can never re-open access.
+    if st.admin_token.is_none()
+        && st.allow_no_auth
+        && matches!(crate::users::user_count(&st.pool).await, Ok(0))
+    {
         return Ok(next.run(req).await);
     }
     Err(StatusCode::UNAUTHORIZED)
@@ -102,7 +113,82 @@ const CHAT_CONTEXT_FILES: usize = 3;
 /// Max characters of each file included in the chat context.
 const CHAT_EXCERPT_CHARS: usize = 2000;
 
+/// Content-Security-Policy for the app. `script-src 'self'` blocks injected
+/// inline/remote scripts (the main XSS payoff — stealing the token); the app's
+/// JS/CSS are external same-origin assets. `object-src 'self'` keeps inline PDF
+/// preview (`<object data=/api/...>`) working; `style-src 'unsafe-inline'` is
+/// needed for Svelte's inline style attributes (folder colors).
+const APP_CSP: &str = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; \
+    form-action 'self'; object-src 'self'; script-src 'self'; \
+    style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; \
+    connect-src 'self'; media-src 'self' blob:; frame-src 'self' blob:";
+
+/// Insert a response header only if the handler didn't already set one.
+fn set_if_absent(h: &mut axum::http::HeaderMap, name: axum::http::header::HeaderName, val: &str) {
+    if !h.contains_key(&name) {
+        if let Ok(v) = axum::http::HeaderValue::from_str(val) {
+            h.insert(name, v);
+        }
+    }
+}
+
+/// Middleware that stamps defense-in-depth security headers on every response
+/// (API and the embedded UI). Handlers may pre-set any of these to override.
+pub async fn security_headers(req: Request, next: Next) -> Response {
+    use axum::http::header::HeaderName;
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    set_if_absent(
+        h,
+        HeaderName::from_static("content-security-policy"),
+        APP_CSP,
+    );
+    set_if_absent(
+        h,
+        HeaderName::from_static("x-content-type-options"),
+        "nosniff",
+    );
+    set_if_absent(h, HeaderName::from_static("referrer-policy"), "no-referrer");
+    set_if_absent(h, HeaderName::from_static("x-frame-options"), "DENY");
+    set_if_absent(
+        h,
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
+    set_if_absent(
+        h,
+        HeaderName::from_static("permissions-policy"),
+        "geolocation=(), camera=(), microphone=()",
+    );
+    res
+}
+
+/// Pick a Content-Type from a file extension, and whether to force a download
+/// (`attachment`) so a scriptable file can't execute if navigated to directly.
+fn download_headers(path: &str) -> (&'static str, bool) {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image/png", false),
+        "jpg" | "jpeg" => ("image/jpeg", false),
+        "gif" => ("image/gif", false),
+        "webp" => ("image/webp", false),
+        "avif" => ("image/avif", false),
+        "bmp" => ("image/bmp", false),
+        "pdf" => ("application/pdf", false),
+        "txt" | "log" | "csv" | "md" | "markdown" => ("text/plain; charset=utf-8", false),
+        "json" => ("application/json; charset=utf-8", false),
+        // Scriptable types: correct type (so `<img>` still previews an SVG) but
+        // forced to download, so a direct navigation can't run script in-origin.
+        "svg" => ("image/svg+xml", true),
+        "html" | "htm" | "xhtml" | "xml" => ("text/plain; charset=utf-8", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
 pub fn router(state: AppState) -> Router {
+    // Axum defaults to a 2 MiB body limit, which silently 413s any real upload
+    // long before chunking is reached. Raise it to the configured maximum.
+    let max_upload = state.max_upload_bytes;
     Router::new()
         .route("/api/files", get(list_files))
         .route(
@@ -136,6 +222,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/register", post(register))
         .route("/api/auth/me", get(me))
         .route("/s/*token", get(serve_share))
+        .layer(axum::extract::DefaultBodyLimit::max(max_upload))
         .with_state(state)
 }
 
@@ -146,8 +233,12 @@ struct Credentials {
 }
 
 fn session_cookie(token: &str) -> String {
+    // `Secure` is accepted by browsers on http://localhost / 127.0.0.1 (treated
+    // as secure contexts) and is required in production, where Nimbus must sit
+    // behind a TLS reverse proxy. This keeps the 30-day session off any
+    // plaintext hop (SSL-strip, missing redirect, http subresource).
     format!(
-        "nimbus_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        "nimbus_session={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
         crate::users::SESSION_TTL_SECS
     )
 }
@@ -181,7 +272,7 @@ async fn logout(State(st): State<AppState>, headers: axum::http::HeaderMap) -> R
     (
         [(
             axum::http::header::SET_COOKIE,
-            "nimbus_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".to_string(),
+            "nimbus_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string(),
         )],
         StatusCode::NO_CONTENT,
     )
@@ -198,6 +289,13 @@ async fn register(
     use axum::response::IntoResponse;
     // When an admin token gates the API, accounts are seeded via env only.
     if st.admin_token.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Self-registration of the first admin is only allowed in explicit open/local
+    // mode. A publicly-exposed instance must seed its admin out-of-band
+    // (NIMBUS_ADMIN_USER/PASSWORD), so an anonymous internet caller can never
+    // race in and seize the sole admin account.
+    if !st.allow_no_auth {
         return Err(StatusCode::FORBIDDEN);
     }
     let created = crate::users::register_first(&st.pool, &cred.username, &cred.password)
@@ -309,7 +407,16 @@ async function go(){{
 document.getElementById('pw').addEventListener('keydown',e=>{{if(e.key==='Enter')go();}});
 </script></body></html>"#
     );
-    Html(body).into_response()
+    // This standalone utility page uses its own inline script (no user-injected
+    // JS), so it opts into a relaxed CSP instead of the app's strict one.
+    const SHARE_CSP: &str = "default-src 'self'; script-src 'unsafe-inline'; \
+        style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; \
+        base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    (
+        [(axum::http::header::CONTENT_SECURITY_POLICY, SHARE_CSP)],
+        Html(body),
+    )
+        .into_response()
 }
 
 /// Public endpoint serving a shared file. The password (if any) is read from the
@@ -551,15 +658,28 @@ async fn upload_file(
     Ok(Json(file))
 }
 
-async fn download_file(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-) -> Result<axum::body::Bytes, StatusCode> {
-    match st.engine.download(&path).await {
-        Ok(bytes) => Ok(bytes.into()),
-        Err(nimbus_core::NimbusError::NotFound(_)) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+async fn download_file(State(st): State<AppState>, Path(path): Path<String>) -> Response {
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    let bytes = match st.engine.download(&path).await {
+        Ok(b) => b,
+        Err(nimbus_core::NimbusError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let (ctype, attach) = download_headers(&path);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if attach {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
     }
+    (headers, axum::body::Bytes::from(bytes)).into_response()
 }
 
 async fn file_history(
@@ -766,6 +886,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         }
     }
 
@@ -985,6 +1107,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_larger_than_default_body_limit_succeeds() {
+        // Regression guard: axum's default 2 MiB limit used to 413 real uploads
+        // before chunking was ever reached. A 3 MiB body must now round-trip.
+        let server = MockServer::start().await;
+        mount_upload(&server).await;
+        let app = router(test_state(server.uri(), None).await);
+        let big = vec![b'a'; 3 * 1024 * 1024];
+        let up = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/files/big.bin")
+                    .body(Body::from(big))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_closed_when_no_auth_disabled() {
+        // With no admin token and open-mode disabled, the API must fail closed.
+        let server = MockServer::start().await;
+        let mut st = test_state(server.uri(), None).await;
+        st.allow_no_auth = false;
+        let app = router(st);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn register_forbidden_when_no_auth_disabled() {
+        // Public self-registration is only allowed in explicit open/local mode.
+        let server = MockServer::start().await;
+        let mut st = test_state(server.uri(), None).await;
+        st.allow_no_auth = false;
+        let app = router(st);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"username":"x","password":"y"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_applied() {
+        let server = MockServer::start().await;
+        let app = router(test_state(server.uri(), None).await)
+            .layer(axum::middleware::from_fn(security_headers));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+    }
+
+    #[tokio::test]
     async fn search_without_index_returns_501() {
         let server = MockServer::start().await;
         let app = router(test_state(server.uri(), None).await);
@@ -1042,6 +1247,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         });
 
         // Upload a text file -> it should be indexed.
@@ -1117,6 +1324,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         });
 
         let resp = app

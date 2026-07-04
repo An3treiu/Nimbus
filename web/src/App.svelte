@@ -170,10 +170,17 @@
     } catch (e) { status = e.message; } finally { chatting = false; }
   }
 
+  // Cap in-tab text preview so a huge file can't OOM the browser tab.
+  const TEXT_PREVIEW_MAX = 2 * 1024 * 1024;
   async function openPreview(path) {
     const kind = previewKind(path);
     preview = { path, kind, text: null };
     if (kind === 'text') {
+      const entry = entries.find((e) => e.path === path);
+      if (entry && entry.size > TEXT_PREVIEW_MAX) {
+        preview = { path, kind, text: '(File too large to preview — use Download above.)' };
+        return;
+      }
       try { preview = { path, kind, text: await fetchText(path) }; } catch (e) { status = e.message; }
     }
   }
@@ -221,7 +228,14 @@
       shareModal = { ...shareModal, result: `${location.origin}${res.url}` };
     } catch (e) { status = e.message; } finally { busy = false; }
   }
-  function copyShare() { navigator.clipboard?.writeText(shareModal.result); status = 'Link copied'; }
+  async function copyShare() {
+    try {
+      await navigator.clipboard.writeText(shareModal.result);
+      status = 'Link copied';
+    } catch {
+      status = 'Copy failed — select and copy the link manually';
+    }
+  }
 
   async function openHistory(entry) {
     try { historyPanel = { path: entry.path, commits: await fileHistory(entry.path) }; }
@@ -380,7 +394,7 @@
       </div>
     {/if}
 
-    {#if status}<div class="status">{status}</div>{/if}
+    {#if status}<div class="status" role="status" aria-live="polite">{status}</div>{/if}
 
     <main class="content"
       role="region"

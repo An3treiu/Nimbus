@@ -34,6 +34,14 @@ pub struct Config {
     /// Optional directory of static frontend assets to serve from disk.
     /// When unset, the frontend embedded in the binary is served.
     pub web_dir: Option<String>,
+    /// Maximum accepted request body size for uploads, in bytes. Axum's default
+    /// is only 2 MiB, which silently breaks the advertised large-file feature, so
+    /// we raise it to a generous, configurable default.
+    pub max_upload_bytes: usize,
+    /// Explicit opt-in/out for the no-credential "open" mode. `None` means
+    /// "auto" — open only on loopback binds (safe, local-only). `Some(false)`
+    /// forces authentication even locally; `Some(true)` forces open mode.
+    pub allow_no_auth: Option<bool>,
 }
 
 impl Config {
@@ -62,6 +70,15 @@ impl Config {
             ai_chat_model: get("NIMBUS_AI_CHAT_MODEL").filter(|s| !s.is_empty()),
             quota_bytes: get("NIMBUS_QUOTA_BYTES").and_then(|s| s.parse().ok()),
             web_dir: get("NIMBUS_WEB_DIR").filter(|s| !s.is_empty()),
+            max_upload_bytes: get("NIMBUS_MAX_UPLOAD_BYTES")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(100 * 1024 * 1024),
+            allow_no_auth: get("NIMBUS_ALLOW_NO_AUTH").map(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            }),
         })
     }
 }
