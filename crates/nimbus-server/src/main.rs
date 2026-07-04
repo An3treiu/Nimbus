@@ -18,6 +18,36 @@ async fn main() -> anyhow::Result<()> {
             println!("nimbus: created admin account '{user}'");
         }
     }
+    // If encryption is on but the local vault is missing (first run OR a lost
+    // /data cache) and a GitHub PAT is available from the environment, try to
+    // restore the wrapped-DEK backup from the repo BEFORE unlocking. Otherwise a
+    // lost /data would be treated as a first run, mint a brand-new DEK, and
+    // orphan every existing encrypted file forever.
+    if cfg.encryption_passphrase.is_some() && !vault::exists(&pool).await? {
+        if let Some(token) = cfg.github_token.as_deref().filter(|t| !t.is_empty()) {
+            let probe = StorageEngine::new(
+                GitHubClient::new(token, "https://api.github.com".to_string()),
+                pool.clone(),
+                cfg.drive_owner.clone(),
+                cfg.drive_repo.clone(),
+                cfg.drive_branch.clone(),
+            );
+            match probe.read_vault_backup().await {
+                Ok(Some(bytes)) => match serde_json::from_slice::<vault::VaultBackup>(&bytes) {
+                    Ok(backup) => {
+                        vault::import_backup(&pool, &backup).await?;
+                        println!(
+                            "nimbus: restored vault metadata from repo backup (.nimbus/vault.json)"
+                        );
+                    }
+                    Err(e) => eprintln!("nimbus: repo vault backup is unreadable: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => eprintln!("nimbus: could not check repo vault backup: {e}"),
+            }
+        }
+    }
+
     // Set up the vault first — it's needed to decrypt a stored token and is
     // shared with the request layer for encrypting newly obtained tokens.
     let vault: Option<Vault> = if let Some(passphrase) = &cfg.encryption_passphrase {
@@ -58,6 +88,27 @@ async fn main() -> anyhow::Result<()> {
         engine = engine.with_vault(v.clone());
     }
     engine = engine.with_quota(cfg.quota_bytes);
+
+    // Best-effort: back up the wrapped-DEK material to the repo so a lost /data
+    // volume can never permanently destroy the drive. Only the wrapped keys are
+    // written, so this preserves zero-knowledge. Requires a working token; if
+    // none is set yet it silently no-ops until one is (env PAT or OAuth).
+    if vault.is_some() {
+        match vault::export_backup(&pool).await {
+            Ok(Some(backup)) => match serde_json::to_vec(&backup) {
+                Ok(bytes) => match engine.write_vault_backup_if_absent(&bytes).await {
+                    Ok(true) => {
+                        println!("nimbus: wrote vault metadata backup to repo (.nimbus/vault.json)")
+                    }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("nimbus: could not write vault backup to repo: {e}"),
+                },
+                Err(e) => eprintln!("nimbus: could not serialize vault backup: {e}"),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("nimbus: could not read vault material: {e}"),
+        }
+    }
 
     // Optional embedding provider drives semantic search.
     let embed_provider = build_embed_provider(&cfg);

@@ -15,6 +15,32 @@ const MANIFEST_MAGIC: &[u8] = b"NIMBUSv1CHUNKED\n";
 
 /// Path prefix under which trashed files live in the repo.
 const TRASH_PREFIX: &str = ".nimbus-trash/";
+/// Path prefix under which durable chunk blobs for large files are committed,
+/// keyed by their own content SHA (so identical chunks dedupe). Committing them
+/// as real tree entries is what keeps GitHub's GC from pruning them.
+const CHUNKS_PREFIX: &str = ".nimbus-chunks/";
+/// Path prefix reserved for Nimbus metadata (e.g. the repo-side vault backup).
+const META_PREFIX: &str = ".nimbus/";
+/// Repo path of the vault-material backup, so losing `/data` can't destroy the
+/// drive. It holds only the *wrapped* DEK (salt + two wrapped forms) — useless
+/// without the passphrase or recovery key, so the zero-knowledge property holds.
+const VAULT_BACKUP_PATH: &str = ".nimbus/vault.json";
+
+/// Path prefixes Nimbus manages internally; user uploads may not target them.
+fn is_reserved_path(path: &str) -> bool {
+    path.starts_with(TRASH_PREFIX)
+        || path.starts_with(CHUNKS_PREFIX)
+        || path.starts_with(META_PREFIX)
+}
+
+/// `LIKE` patterns for the internal prefixes hidden from user-facing listings.
+fn hidden_like() -> [String; 3] {
+    [
+        format!("{TRASH_PREFIX}%"),
+        format!("{CHUNKS_PREFIX}%"),
+        format!("{META_PREFIX}%"),
+    ]
+}
 
 /// A trashed file: where it now lives, where it came from, and when it was deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,6 +65,45 @@ struct Manifest {
     size: u64,
     /// Chunk blob SHAs, in order.
     chunks: Vec<String>,
+}
+
+/// The result of writing content to blobs: either a single blob, or a manifest
+/// plus the chunk blobs it references (which must be committed to stay durable).
+enum Stored {
+    Single(String),
+    Chunked {
+        manifest: String,
+        chunks: Vec<String>,
+    },
+}
+
+impl Stored {
+    /// The blob SHA to record in the cache / commit at the file's own path.
+    fn content_sha(&self) -> &str {
+        match self {
+            Stored::Single(sha) => sha,
+            Stored::Chunked { manifest, .. } => manifest,
+        }
+    }
+
+    /// Tree changes that add this content at `path`, including durable tree
+    /// entries for every chunk blob (keyed by SHA under `.nimbus-chunks/`), so
+    /// GitHub's garbage collector can never prune a live large file.
+    fn add_changes(&self, path: &str) -> Vec<TreeChange> {
+        let mut changes = vec![TreeChange {
+            path: path.to_string(),
+            blob_sha: Some(self.content_sha().to_string()),
+        }];
+        if let Stored::Chunked { chunks, .. } = self {
+            for sha in chunks {
+                changes.push(TreeChange {
+                    path: format!("{CHUNKS_PREFIX}{sha}"),
+                    blob_sha: Some(sha.clone()),
+                });
+            }
+        }
+        changes
+    }
 }
 
 /// Orchestrates the drive model on top of GitHub (durable commits) + the local cache.
@@ -97,12 +162,15 @@ impl StorageEngine {
 
     /// Current usage: (bytes used, file count), excluding trashed files.
     pub async fn usage(&self) -> Result<(u64, u64)> {
+        let h = hidden_like();
         let row: (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(size), 0), COUNT(*) FROM cached_files \
-             WHERE drive = ? AND path NOT LIKE ?",
+             WHERE drive = ? AND path NOT LIKE ? AND path NOT LIKE ? AND path NOT LIKE ?",
         )
         .bind(self.drive_key())
-        .bind(format!("{TRASH_PREFIX}%"))
+        .bind(&h[0])
+        .bind(&h[1])
+        .bind(&h[2])
         .fetch_one(&self.pool)
         .await
         .map_err(|e| NimbusError::Storage(e.to_string()))?;
@@ -152,10 +220,14 @@ impl StorageEngine {
     /// Store file content as one or more blobs and return the SHA to commit at
     /// `path`. Small files become a single (optionally encrypted) blob; large
     /// files are split into chunk blobs plus a manifest blob.
-    async fn store_content(&self, path: &str, bytes: &[u8]) -> Result<String> {
+    async fn store_content(&self, path: &str, bytes: &[u8]) -> Result<Stored> {
         if bytes.len() <= self.chunk_size {
             let stored = self.seal(path, bytes)?;
-            return self.gh.create_blob(&self.owner, &self.repo, &stored).await;
+            let sha = self
+                .gh
+                .create_blob(&self.owner, &self.repo, &stored)
+                .await?;
+            return Ok(Stored::Single(sha));
         }
         let mut chunks = Vec::new();
         for chunk in bytes.chunks(self.chunk_size) {
@@ -168,18 +240,30 @@ impl StorageEngine {
         }
         let manifest = Manifest {
             size: bytes.len() as u64,
-            chunks,
+            chunks: chunks.clone(),
         };
         let mut blob = MANIFEST_MAGIC.to_vec();
         blob.extend_from_slice(
             &serde_json::to_vec(&manifest).map_err(|e| NimbusError::Storage(e.to_string()))?,
         );
-        self.gh.create_blob(&self.owner, &self.repo, &blob).await
+        let manifest_sha = self.gh.create_blob(&self.owner, &self.repo, &blob).await?;
+        Ok(Stored::Chunked {
+            manifest: manifest_sha,
+            chunks,
+        })
     }
 
     /// Upload bytes to `path`: create a blob, commit it to the branch so it is
     /// durable, then record it in the cache.
     pub async fn upload(&self, path: &str, bytes: &[u8]) -> Result<DriveFile> {
+        // Reject writes to Nimbus-managed namespaces: otherwise a user could
+        // hide unbounded data from the UI and dodge the quota (paths under
+        // .nimbus-trash/ etc. are excluded from usage() and listings).
+        if is_reserved_path(path) {
+            return Err(NimbusError::Storage(format!(
+                "path '{path}' is reserved for Nimbus internal storage"
+            )));
+        }
         if let Some(quota) = self.quota_bytes {
             let (used, _) = self.usage().await?;
             if used.saturating_add(bytes.len() as u64) > quota {
@@ -189,14 +273,16 @@ impl StorageEngine {
                 )));
             }
         }
-        let sha = self.store_content(path, bytes).await?;
+        let stored = self.store_content(path, bytes).await?;
+        let content_sha = stored.content_sha().to_string();
+        // One atomic commit carries the file (or its manifest) *and* every chunk
+        // blob as a real tree entry, so large files stay durable across GitHub GC.
         self.gh
-            .commit_blob(
+            .commit_changes(
                 &self.owner,
                 &self.repo,
                 &self.branch,
-                path,
-                &sha,
+                &stored.add_changes(path),
                 &format!("nimbus: upload {path}"),
             )
             .await?;
@@ -204,7 +290,7 @@ impl StorageEngine {
             path: path.to_string(),
             kind: FileKind::File,
             size: bytes.len() as u64,
-            sha: Some(sha),
+            sha: Some(content_sha),
         };
         self.cache_put(&file).await?;
         Ok(file)
@@ -262,12 +348,15 @@ impl StorageEngine {
 
     /// List cached files for this drive, sorted by path.
     pub async fn list(&self) -> Result<Vec<DriveFile>> {
+        let h = hidden_like();
         let rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
             "SELECT path, kind, size, sha FROM cached_files WHERE drive = ? \
-             AND path NOT LIKE ? ORDER BY path",
+             AND path NOT LIKE ? AND path NOT LIKE ? AND path NOT LIKE ? ORDER BY path",
         )
         .bind(self.drive_key())
-        .bind(format!("{TRASH_PREFIX}%"))
+        .bind(&h[0])
+        .bind(&h[1])
+        .bind(&h[2])
         .fetch_all(&self.pool)
         .await
         .map_err(|e| NimbusError::Storage(e.to_string()))?;
@@ -345,11 +434,11 @@ impl StorageEngine {
     /// With encryption on, the ciphertext is bound to its path (AAD), so we must
     /// re-encrypt under the new path. Without encryption, we reuse the blob SHA.
     pub async fn move_file(&self, from: &str, to: &str) -> Result<()> {
-        let (new_sha, size) = if self.vault.is_some() {
-            // Re-encrypt under the new path.
+        let (stored, size) = if self.vault.is_some() {
+            // Re-encrypt under the new path (ciphertext is path-bound via AAD).
             let bytes = self.download(from).await?;
-            let sha = self.store_content(to, &bytes).await?;
-            (sha, bytes.len() as u64)
+            let stored = self.store_content(to, &bytes).await?;
+            (stored, bytes.len() as u64)
         } else {
             let row: Option<(String, i64)> =
                 sqlx::query_as("SELECT sha, size FROM cached_files WHERE drive = ? AND path = ?")
@@ -359,19 +448,17 @@ impl StorageEngine {
                     .await
                     .map_err(|e| NimbusError::Storage(e.to_string()))?;
             let (sha, size) = row.ok_or_else(|| NimbusError::NotFound(from.to_string()))?;
-            (sha, size as u64)
+            // Reuse the existing blob SHA (its chunks, if any, are already
+            // committed under .nimbus-chunks/ and stay referenced).
+            (Stored::Single(sha), size as u64)
         };
 
-        let changes = [
-            TreeChange {
-                path: from.to_string(),
-                blob_sha: None,
-            },
-            TreeChange {
-                path: to.to_string(),
-                blob_sha: Some(new_sha.clone()),
-            },
-        ];
+        let new_sha = stored.content_sha().to_string();
+        let mut changes = vec![TreeChange {
+            path: from.to_string(),
+            blob_sha: None,
+        }];
+        changes.extend(stored.add_changes(to));
         self.gh
             .commit_changes(
                 &self.owner,
@@ -417,13 +504,16 @@ impl StorageEngine {
         } else {
             format!("{prefix}/")
         };
+        let h = hidden_like();
         let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
             "SELECT path, size, sha FROM cached_files WHERE drive = ? AND path LIKE ? \
-             AND path NOT LIKE ? ORDER BY path",
+             AND path NOT LIKE ? AND path NOT LIKE ? AND path NOT LIKE ? ORDER BY path",
         )
         .bind(self.drive_key())
         .bind(format!("{norm}%"))
-        .bind(format!("{TRASH_PREFIX}%"))
+        .bind(&h[0])
+        .bind(&h[1])
+        .bind(&h[2])
         .fetch_all(&self.pool)
         .await
         .map_err(|e| NimbusError::Storage(e.to_string()))?;
@@ -592,6 +682,48 @@ impl StorageEngine {
             purged += 1;
         }
         Ok(purged)
+    }
+
+    /// Read the repo-side vault backup (`.nimbus/vault.json`), if present.
+    /// Used at startup to recover the wrapped DEK when the local `/data` cache
+    /// was lost — the drive stays decryptable with the passphrase or recovery key.
+    pub async fn read_vault_backup(&self) -> Result<Option<Vec<u8>>> {
+        let files = self
+            .gh
+            .list_tree(&self.owner, &self.repo, &self.branch)
+            .await?;
+        match files.into_iter().find(|f| f.path == VAULT_BACKUP_PATH) {
+            Some(f) => Ok(Some(
+                self.gh.get_blob(&self.owner, &self.repo, &f.sha).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Write the vault-material backup to the repo if it isn't there yet. The
+    /// bytes are stored verbatim (never sealed) — they must be readable without
+    /// the DEK and only ever contain the *wrapped* key material. Returns whether
+    /// a write happened.
+    pub async fn write_vault_backup_if_absent(&self, json: &[u8]) -> Result<bool> {
+        let files = self
+            .gh
+            .list_tree(&self.owner, &self.repo, &self.branch)
+            .await?;
+        if files.iter().any(|f| f.path == VAULT_BACKUP_PATH) {
+            return Ok(false);
+        }
+        let sha = self.gh.create_blob(&self.owner, &self.repo, json).await?;
+        self.gh
+            .commit_blob(
+                &self.owner,
+                &self.repo,
+                &self.branch,
+                VAULT_BACKUP_PATH,
+                &sha,
+                "nimbus: vault metadata backup",
+            )
+            .await?;
+        Ok(true)
     }
 }
 
@@ -1010,5 +1142,87 @@ mod tests {
                 ("docs/a.md", &FileKind::File)
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reserved_path_upload_is_rejected() {
+        // Writing under a Nimbus-managed prefix would dodge the quota and hide
+        // data from the UI, so it must be refused before any network call.
+        let pool = memory_pool().await;
+        let gh = GitHubClient::new("tok", "http://unused");
+        let engine = StorageEngine::new(gh, pool, "me", "drive", "main");
+        assert!(engine.upload(".nimbus-chunks/x", b"d").await.is_err());
+        assert!(engine.upload(".nimbus-trash/1/a.txt", b"d").await.is_err());
+        assert!(engine.upload(".nimbus/vault.json", b"d").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_commits_chunk_blobs_as_tree_entries() {
+        // The durability fix: chunk blobs must be committed as real tree entries
+        // (under .nimbus-chunks/) so GitHub's GC can't prune a live large file.
+        let server = MockServer::start().await;
+        mount_upload(&server, "blob").await;
+        let gh = GitHubClient::new("tok", server.uri());
+        let pool = memory_pool().await;
+        let engine = StorageEngine::new(gh, pool, "me", "drive", "main").with_chunk_size(4);
+
+        engine.upload("big.bin", b"0123456789").await.unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let tree_post = reqs
+            .iter()
+            .find(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/git/trees"))
+            .expect("a tree POST was made");
+        let body = String::from_utf8_lossy(&tree_post.body);
+        assert!(
+            body.contains(".nimbus-chunks/"),
+            "chunk blobs must be committed as tree entries, got: {body}"
+        );
+        assert!(
+            body.contains("big.bin"),
+            "manifest must be committed at path"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_vault_backup_returns_repo_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wpath("/repos/me/drive/git/ref/heads/main"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "object": { "sha": "h1" } })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wpath("/repos/me/drive/git/commits/h1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "tree": { "sha": "tr1" } })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wpath("/repos/me/drive/git/trees/tr1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tree": [
+                    { "path": ".nimbus/vault.json", "type": "blob", "sha": "vsha", "size": 9 }
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wpath("/repos/me/drive/git/blobs/vsha"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "content": nimbus_github::encode_blob(b"{\"k\":1}") })),
+            )
+            .mount(&server)
+            .await;
+
+        let gh = GitHubClient::new("tok", server.uri());
+        let pool = memory_pool().await;
+        let engine = StorageEngine::new(gh, pool, "me", "drive", "main");
+        let bytes = engine.read_vault_backup().await.unwrap();
+        assert_eq!(bytes.as_deref(), Some(&b"{\"k\":1}"[..]));
     }
 }
