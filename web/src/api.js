@@ -5,7 +5,9 @@
 // cookie so plain <img>/<a download> requests (which can't set headers) pass auth.
 export function setToken(t) {
   localStorage.setItem('nimbus_token', t);
-  document.cookie = `nimbus_token=${encodeURIComponent(t)}; path=/; SameSite=Strict`;
+  // `Secure` keeps the token cookie off any plaintext hop. Browsers accept it on
+  // http://localhost for dev; production must run behind a TLS reverse proxy.
+  document.cookie = `nimbus_token=${encodeURIComponent(t)}; path=/; SameSite=Strict; Secure`;
 }
 function token() {
   return localStorage.getItem('nimbus_token') || '';

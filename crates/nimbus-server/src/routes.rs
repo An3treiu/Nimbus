@@ -38,6 +38,12 @@ pub struct AppState {
     pub vault: Option<Vault>,
     /// When set, `/api/*` requires this token (Bearer header or cookie).
     pub admin_token: Option<String>,
+    /// When true, `/api/*` is reachable with no credential *only while no admin
+    /// token is set and no account exists* (loopback/local convenience). Defaults
+    /// to true on loopback binds, false otherwise — see `main.rs`.
+    pub allow_no_auth: bool,
+    /// Max accepted upload body size in bytes (see `Config::max_upload_bytes`).
+    pub max_upload_bytes: usize,
 }
 
 /// Auth gate for `/api/*`. When `admin_token` is configured, requires a matching
@@ -87,9 +93,14 @@ async fn require_auth(
             return Ok(next.run(req).await);
         }
     }
-    // 3. Open instance: no admin token and no accounts (loopback/dev).
-    let no_users = crate::users::user_count(&st.pool).await.unwrap_or(0) == 0;
-    if st.admin_token.is_none() && no_users {
+    // 3. Explicitly-opted-in open instance: no admin token, open mode allowed,
+    //    and no accounts exist yet (loopback/local bootstrap). Fails CLOSED on any
+    //    DB error — the gate only opens on a *definitive* zero-user count, so a
+    //    transient SQLite error can never re-open access.
+    if st.admin_token.is_none()
+        && st.allow_no_auth
+        && matches!(crate::users::user_count(&st.pool).await, Ok(0))
+    {
         return Ok(next.run(req).await);
     }
     Err(StatusCode::UNAUTHORIZED)
@@ -103,6 +114,9 @@ const CHAT_CONTEXT_FILES: usize = 3;
 const CHAT_EXCERPT_CHARS: usize = 2000;
 
 pub fn router(state: AppState) -> Router {
+    // Axum defaults to a 2 MiB body limit, which silently 413s any real upload
+    // long before chunking is reached. Raise it to the configured maximum.
+    let max_upload = state.max_upload_bytes;
     Router::new()
         .route("/api/files", get(list_files))
         .route(
@@ -136,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/register", post(register))
         .route("/api/auth/me", get(me))
         .route("/s/*token", get(serve_share))
+        .layer(axum::extract::DefaultBodyLimit::max(max_upload))
         .with_state(state)
 }
 
@@ -146,8 +161,12 @@ struct Credentials {
 }
 
 fn session_cookie(token: &str) -> String {
+    // `Secure` is accepted by browsers on http://localhost / 127.0.0.1 (treated
+    // as secure contexts) and is required in production, where Nimbus must sit
+    // behind a TLS reverse proxy. This keeps the 30-day session off any
+    // plaintext hop (SSL-strip, missing redirect, http subresource).
     format!(
-        "nimbus_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+        "nimbus_session={token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age={}",
         crate::users::SESSION_TTL_SECS
     )
 }
@@ -181,7 +200,7 @@ async fn logout(State(st): State<AppState>, headers: axum::http::HeaderMap) -> R
     (
         [(
             axum::http::header::SET_COOKIE,
-            "nimbus_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0".to_string(),
+            "nimbus_session=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0".to_string(),
         )],
         StatusCode::NO_CONTENT,
     )
@@ -198,6 +217,13 @@ async fn register(
     use axum::response::IntoResponse;
     // When an admin token gates the API, accounts are seeded via env only.
     if st.admin_token.is_some() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Self-registration of the first admin is only allowed in explicit open/local
+    // mode. A publicly-exposed instance must seed its admin out-of-band
+    // (NIMBUS_ADMIN_USER/PASSWORD), so an anonymous internet caller can never
+    // race in and seize the sole admin account.
+    if !st.allow_no_auth {
         return Err(StatusCode::FORBIDDEN);
     }
     let created = crate::users::register_first(&st.pool, &cred.username, &cred.password)
@@ -766,6 +792,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         }
     }
 
@@ -985,6 +1013,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_larger_than_default_body_limit_succeeds() {
+        // Regression guard: axum's default 2 MiB limit used to 413 real uploads
+        // before chunking was ever reached. A 3 MiB body must now round-trip.
+        let server = MockServer::start().await;
+        mount_upload(&server).await;
+        let app = router(test_state(server.uri(), None).await);
+        let big = vec![b'a'; 3 * 1024 * 1024];
+        let up = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/files/big.bin")
+                    .body(Body::from(big))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn api_closed_when_no_auth_disabled() {
+        // With no admin token and open-mode disabled, the API must fail closed.
+        let server = MockServer::start().await;
+        let mut st = test_state(server.uri(), None).await;
+        st.allow_no_auth = false;
+        let app = router(st);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/files")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn register_forbidden_when_no_auth_disabled() {
+        // Public self-registration is only allowed in explicit open/local mode.
+        let server = MockServer::start().await;
+        let mut st = test_state(server.uri(), None).await;
+        st.allow_no_auth = false;
+        let app = router(st);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"username":"x","password":"y"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn search_without_index_returns_501() {
         let server = MockServer::start().await;
         let app = router(test_state(server.uri(), None).await);
@@ -1042,6 +1131,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         });
 
         // Upload a text file -> it should be indexed.
@@ -1117,6 +1208,8 @@ mod tests {
             drive_owner: "me".into(),
             vault: None,
             admin_token: None,
+            allow_no_auth: true,
+            max_upload_bytes: 100 * 1024 * 1024,
         });
 
         let resp = app

@@ -7,7 +7,7 @@
 //! future enhancement; until then, only share from instances you trust.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use nimbus_crypto::{derive_key, generate_key, generate_salt};
+use nimbus_crypto::{generate_key, generate_salt};
 use sqlx::SqlitePool;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub async fn create_share(
     let (salt, hash): (Option<Vec<u8>>, Option<Vec<u8>>) = match password {
         Some(pw) if !pw.is_empty() => {
             let salt = generate_salt();
-            let hash = derive_key(pw, &salt).map_err(|e| anyhow::anyhow!("hash: {e}"))?;
+            let hash = crate::users::derive_key_blocking(pw.to_string(), salt.to_vec()).await?;
             (Some(salt.to_vec()), Some(hash.to_vec()))
         }
         _ => (None, None),
@@ -81,7 +81,9 @@ pub async fn resolve_share(
     }
     if let (Some(salt), Some(expected)) = (pw_salt, pw_hash) {
         let provided = password.ok_or(ShareError::PasswordRequired)?;
-        let got = derive_key(provided, &salt).map_err(|_| ShareError::BadPassword)?;
+        let got = crate::users::derive_key_blocking(provided.to_string(), salt)
+            .await
+            .map_err(|_| ShareError::BadPassword)?;
         if !nimbus_crypto::constant_eq(got.as_slice(), &expected) {
             return Err(ShareError::BadPassword);
         }

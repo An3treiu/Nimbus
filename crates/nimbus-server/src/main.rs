@@ -77,6 +77,12 @@ async fn main() -> anyhow::Result<()> {
         println!("nimbus: chat DISABLED (set NIMBUS_AI_PROVIDER to openai/ollama/anthropic)");
     }
 
+    // Open (no-credential) mode defaults to loopback-only, so a public bind
+    // always requires authentication. It can be forced on/off via env.
+    let allow_no_auth = cfg
+        .allow_no_auth
+        .unwrap_or_else(|| is_loopback(&cfg.bind_addr));
+
     let state = AppState {
         engine: Arc::new(engine),
         search,
@@ -86,10 +92,22 @@ async fn main() -> anyhow::Result<()> {
         drive_owner: cfg.drive_owner.clone(),
         vault: vault.clone(),
         admin_token: cfg.admin_token.clone(),
+        allow_no_auth,
+        max_upload_bytes: cfg.max_upload_bytes,
     };
 
     if cfg.admin_token.is_some() {
         println!("nimbus: API authentication ENABLED (NIMBUS_ADMIN_TOKEN)");
+    } else if allow_no_auth {
+        println!(
+            "nimbus: OPEN mode — no API authentication (loopback/local). Create an account or set \
+             NIMBUS_ADMIN_TOKEN before exposing this instance to a network."
+        );
+    } else {
+        println!(
+            "nimbus: API requires login (accounts mode). Seed an admin via \
+             NIMBUS_ADMIN_USER/NIMBUS_ADMIN_PASSWORD, or set NIMBUS_ALLOW_NO_AUTH=1 for open local use."
+        );
     }
     guard_bind(&cfg.bind_addr, cfg.admin_token.is_some())?;
     // API routes, with the frontend served as a fallback (same origin).
@@ -180,15 +198,19 @@ fn build_chat_provider(cfg: &Config) -> Option<Arc<dyn ChatProvider>> {
     }
 }
 
-/// Refuse to bind to a non-loopback address unless API auth is configured.
-/// On loopback we allow no-auth for convenient single-user/local use.
-fn guard_bind(bind_addr: &str, auth_enabled: bool) -> anyhow::Result<()> {
+/// Whether `bind_addr` refers to a loopback (local-only) interface.
+fn is_loopback(bind_addr: &str) -> bool {
     let host = bind_addr
         .rsplit_once(':')
         .map(|(h, _)| h)
         .unwrap_or(bind_addr);
-    let is_loopback =
-        host.starts_with("127.") || host == "localhost" || host == "::1" || host == "[::1]";
+    host.starts_with("127.") || host == "localhost" || host == "::1" || host == "[::1]"
+}
+
+/// Refuse to bind to a non-loopback address unless API auth is configured.
+/// On loopback we allow no-auth for convenient single-user/local use.
+fn guard_bind(bind_addr: &str, auth_enabled: bool) -> anyhow::Result<()> {
+    let is_loopback = is_loopback(bind_addr);
     if !is_loopback && !auth_enabled {
         anyhow::bail!(
             "refusing to bind to non-loopback address {bind_addr} without authentication. \
@@ -209,7 +231,7 @@ fn guard_bind(bind_addr: &str, auth_enabled: bool) -> anyhow::Result<()> {
 /// This is the only time the key is ever shown.
 fn emit_recovery_key(recovery: &str, out_path: Option<&str>) -> anyhow::Result<()> {
     if let Some(path) = out_path {
-        std::fs::write(path, format!("{recovery}\n"))?;
+        write_secret_file(path, &format!("{recovery}\n"))?;
         println!(
             "nimbus: recovery key written to {path} — store it safely, then delete it from disk."
         );
@@ -222,5 +244,27 @@ fn emit_recovery_key(recovery: &str, out_path: Option<&str>) -> anyhow::Result<(
     eprintln!("--------------------------------------------------------");
     eprintln!(" {recovery}");
     eprintln!("========================================================\n");
+    Ok(())
+}
+
+/// Write a secret to disk with owner-only permissions where the OS supports it
+/// (0600 on Unix). The recovery key must never be left world-readable.
+fn write_secret_file(path: &str, contents: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(contents.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, contents)?;
+    }
     Ok(())
 }
