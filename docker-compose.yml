@@ -37,6 +37,21 @@ services:
     restart: unless-stopped
     expose:
       - "8080"
+    # Least-privilege hardening: unprivileged user, no new privileges, all Linux
+    # capabilities dropped, read-only root filesystem (only /data + /tmp writable).
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
 
   caddy:
     image: caddy:2

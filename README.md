@@ -134,6 +134,8 @@ All configuration is via environment variables.
 | `NIMBUS_BIND_ADDR` | — | `127.0.0.1:8080` | Listen address |
 | `NIMBUS_DATABASE_URL` | — | `sqlite:nimbus.db?mode=rwc` | Local cache DB |
 | `NIMBUS_WEB_DIR` | — | *(embedded)* | Serve the UI from a directory instead of the embedded copy |
+| `NIMBUS_ALLOW_NO_AUTH` | — | *(loopback only)* | Force no-credential open mode on (`1`) or off (`0`). Public binds always require auth. |
+| `NIMBUS_MAX_UPLOAD_BYTES` | — | `104857600` | Max upload size in bytes (100 MiB); larger files are auto-chunked |
 
 ## Encryption (zero-knowledge)
 
@@ -144,6 +146,22 @@ encrypts files and is itself wrapped by both a key derived from your passphrase
 bound as AES-GCM associated data, so ciphertext can't be silently moved between paths.
 
 > ⚠️ Lose **both** the passphrase and the recovery key and your data is unrecoverable — that's the point of zero-knowledge.
+
+The wrapped data key (never the passphrase or recovery key) is also backed up to
+your repo at `.nimbus/vault.json` and restored automatically if the local cache
+is lost — so losing `/data` no longer destroys an encrypted drive.
+
+## Security
+
+Security is the product. Nimbus ships client-side zero-knowledge encryption,
+Argon2id password hashing (run off the async runtime), **fail-closed**
+authentication, `Secure`/`HttpOnly` cookies, a strict Content-Security-Policy and
+defense-in-depth headers, durable GitHub-backed storage (large-file chunks are
+committed as real git objects so GC can't prune them), and hardened, non-root
+Docker defaults. See **[`SECURITY.md`](SECURITY.md)** for the threat model, the
+deployment hardening guide, the security roadmap, and how to report a
+vulnerability. **There is no built-in rate limiting yet** — add it at your
+reverse proxy.
 
 ## AI (bring your own)
 
