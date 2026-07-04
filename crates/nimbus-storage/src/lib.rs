@@ -42,6 +42,14 @@ fn hidden_like() -> [String; 3] {
     ]
 }
 
+/// Escape SQL `LIKE` wildcards so a literal folder name (e.g. `50%` or `a_b`)
+/// can't over-match. Pair with `ESCAPE '\'` in the query.
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 /// A trashed file: where it now lives, where it came from, and when it was deleted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrashEntry {
@@ -506,11 +514,11 @@ impl StorageEngine {
         };
         let h = hidden_like();
         let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
-            "SELECT path, size, sha FROM cached_files WHERE drive = ? AND path LIKE ? \
+            "SELECT path, size, sha FROM cached_files WHERE drive = ? AND path LIKE ? ESCAPE '\\' \
              AND path NOT LIKE ? AND path NOT LIKE ? AND path NOT LIKE ? ORDER BY path",
         )
         .bind(self.drive_key())
-        .bind(format!("{norm}%"))
+        .bind(format!("{}%", escape_like(&norm)))
         .bind(&h[0])
         .bind(&h[1])
         .bind(&h[2])
@@ -521,7 +529,11 @@ impl StorageEngine {
         let mut folders: BTreeSet<String> = BTreeSet::new();
         let mut files: Vec<DriveFile> = Vec::new();
         for (path, size, sha) in rows {
-            let rest = &path[norm.len()..];
+            // strip_prefix avoids a byte-slice that could panic on a multi-byte
+            // boundary if a row somehow doesn't start with `norm`.
+            let Some(rest) = path.strip_prefix(norm.as_str()) else {
+                continue;
+            };
             if rest.is_empty() {
                 continue;
             }
@@ -1224,5 +1236,38 @@ mod tests {
         let engine = StorageEngine::new(gh, pool, "me", "drive", "main");
         let bytes = engine.read_vault_backup().await.unwrap();
         assert_eq!(bytes.as_deref(), Some(&b"{\"k\":1}"[..]));
+    }
+
+    #[tokio::test]
+    async fn list_dir_handles_unicode_and_like_metachars() {
+        let pool = memory_pool().await;
+        for p in ["café/résumé.txt", "a_b/c.txt", "aXb/d.txt", "50%/e.txt"] {
+            sqlx::query("INSERT INTO cached_files (drive, path, kind, size, sha) VALUES ('me/drive', ?, 'file', 1, 's')")
+                .bind(p)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let gh = GitHubClient::new("tok", "http://unused");
+        let engine = StorageEngine::new(gh, pool, "me", "drive", "main");
+
+        // Unicode folder: must not panic on a multi-byte boundary, lists child.
+        let cafe = engine.list_dir("café").await.unwrap();
+        assert_eq!(
+            cafe.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["café/résumé.txt"]
+        );
+        // "a_b" must NOT over-match "aXb" — the underscore is a LIKE wildcard.
+        let ab = engine.list_dir("a_b").await.unwrap();
+        assert_eq!(
+            ab.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["a_b/c.txt"]
+        );
+        // "50%" folder — percent is a LIKE wildcard — matches only itself.
+        let pct = engine.list_dir("50%").await.unwrap();
+        assert_eq!(
+            pct.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            vec!["50%/e.txt"]
+        );
     }
 }

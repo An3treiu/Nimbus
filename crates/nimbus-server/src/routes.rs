@@ -113,6 +113,78 @@ const CHAT_CONTEXT_FILES: usize = 3;
 /// Max characters of each file included in the chat context.
 const CHAT_EXCERPT_CHARS: usize = 2000;
 
+/// Content-Security-Policy for the app. `script-src 'self'` blocks injected
+/// inline/remote scripts (the main XSS payoff — stealing the token); the app's
+/// JS/CSS are external same-origin assets. `object-src 'self'` keeps inline PDF
+/// preview (`<object data=/api/...>`) working; `style-src 'unsafe-inline'` is
+/// needed for Svelte's inline style attributes (folder colors).
+const APP_CSP: &str = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; \
+    form-action 'self'; object-src 'self'; script-src 'self'; \
+    style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; \
+    connect-src 'self'; media-src 'self' blob:; frame-src 'self' blob:";
+
+/// Insert a response header only if the handler didn't already set one.
+fn set_if_absent(h: &mut axum::http::HeaderMap, name: axum::http::header::HeaderName, val: &str) {
+    if !h.contains_key(&name) {
+        if let Ok(v) = axum::http::HeaderValue::from_str(val) {
+            h.insert(name, v);
+        }
+    }
+}
+
+/// Middleware that stamps defense-in-depth security headers on every response
+/// (API and the embedded UI). Handlers may pre-set any of these to override.
+pub async fn security_headers(req: Request, next: Next) -> Response {
+    use axum::http::header::HeaderName;
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    set_if_absent(
+        h,
+        HeaderName::from_static("content-security-policy"),
+        APP_CSP,
+    );
+    set_if_absent(
+        h,
+        HeaderName::from_static("x-content-type-options"),
+        "nosniff",
+    );
+    set_if_absent(h, HeaderName::from_static("referrer-policy"), "no-referrer");
+    set_if_absent(h, HeaderName::from_static("x-frame-options"), "DENY");
+    set_if_absent(
+        h,
+        HeaderName::from_static("cross-origin-opener-policy"),
+        "same-origin",
+    );
+    set_if_absent(
+        h,
+        HeaderName::from_static("permissions-policy"),
+        "geolocation=(), camera=(), microphone=()",
+    );
+    res
+}
+
+/// Pick a Content-Type from a file extension, and whether to force a download
+/// (`attachment`) so a scriptable file can't execute if navigated to directly.
+fn download_headers(path: &str) -> (&'static str, bool) {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image/png", false),
+        "jpg" | "jpeg" => ("image/jpeg", false),
+        "gif" => ("image/gif", false),
+        "webp" => ("image/webp", false),
+        "avif" => ("image/avif", false),
+        "bmp" => ("image/bmp", false),
+        "pdf" => ("application/pdf", false),
+        "txt" | "log" | "csv" | "md" | "markdown" => ("text/plain; charset=utf-8", false),
+        "json" => ("application/json; charset=utf-8", false),
+        // Scriptable types: correct type (so `<img>` still previews an SVG) but
+        // forced to download, so a direct navigation can't run script in-origin.
+        "svg" => ("image/svg+xml", true),
+        "html" | "htm" | "xhtml" | "xml" => ("text/plain; charset=utf-8", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     // Axum defaults to a 2 MiB body limit, which silently 413s any real upload
     // long before chunking is reached. Raise it to the configured maximum.
@@ -335,7 +407,16 @@ async function go(){{
 document.getElementById('pw').addEventListener('keydown',e=>{{if(e.key==='Enter')go();}});
 </script></body></html>"#
     );
-    Html(body).into_response()
+    // This standalone utility page uses its own inline script (no user-injected
+    // JS), so it opts into a relaxed CSP instead of the app's strict one.
+    const SHARE_CSP: &str = "default-src 'self'; script-src 'unsafe-inline'; \
+        style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; \
+        base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    (
+        [(axum::http::header::CONTENT_SECURITY_POLICY, SHARE_CSP)],
+        Html(body),
+    )
+        .into_response()
 }
 
 /// Public endpoint serving a shared file. The password (if any) is read from the
@@ -577,15 +658,28 @@ async fn upload_file(
     Ok(Json(file))
 }
 
-async fn download_file(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-) -> Result<axum::body::Bytes, StatusCode> {
-    match st.engine.download(&path).await {
-        Ok(bytes) => Ok(bytes.into()),
-        Err(nimbus_core::NimbusError::NotFound(_)) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::BAD_GATEWAY),
+async fn download_file(State(st): State<AppState>, Path(path): Path<String>) -> Response {
+    use axum::http::{header, HeaderMap, HeaderValue};
+    use axum::response::IntoResponse;
+    let bytes = match st.engine.download(&path).await {
+        Ok(b) => b,
+        Err(nimbus_core::NimbusError::NotFound(_)) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    let (ctype, attach) = download_headers(&path);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if attach {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
     }
+    (headers, axum::body::Bytes::from(bytes)).into_response()
 }
 
 async fn file_history(
@@ -1071,6 +1165,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn security_headers_are_applied() {
+        let server = MockServer::start().await;
+        let app = router(test_state(server.uri(), None).await)
+            .layer(axum::middleware::from_fn(security_headers));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.headers().contains_key("content-security-policy"));
+        assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
     }
 
     #[tokio::test]

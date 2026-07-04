@@ -172,6 +172,9 @@ async fn main() -> anyhow::Result<()> {
             routes::router(state).fallback(nimbus_server::assets::static_handler)
         }
     };
+    // Defense-in-depth security headers (CSP, nosniff, frame/referrer/COOP) on
+    // every response, including the embedded UI served by the fallback.
+    let app = app.layer(axum::middleware::from_fn(routes::security_headers));
 
     let listener = tokio::net::TcpListener::bind(&cfg.bind_addr).await?;
     println!("nimbus listening on http://{}", cfg.bind_addr);
